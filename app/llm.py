@@ -62,7 +62,7 @@ def chat_json(
     timeout: float = 10.0,
     retries: int = 1,
     deadline: float | None = None,
-    max_tokens: int = 900,
+    max_tokens: int = 2000,
     temperature: float = 0.0,
 ) -> dict:
     """One JSON-mode chat completion with a per-attempt timeout and bounded retries.
@@ -90,7 +90,11 @@ def chat_json(
             if use_json_mode:
                 kwargs["response_format"] = {"type": "json_object"}
             resp = client.chat.completions.create(**kwargs)
-            content = resp.choices[0].message.content or ""
+            choice = resp.choices[0]
+            content = choice.message.content or ""
+            if not content and choice.finish_reason == "length":
+                # Hidden reasoning used the whole token budget; retrying is the only fix.
+                raise ValueError("empty content (token limit reached during reasoning)")
             return parse_json(content)
         except Exception as e:  # network, timeout, bad JSON, provider errors
             last_err = e

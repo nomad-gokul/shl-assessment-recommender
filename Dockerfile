@@ -12,5 +12,6 @@ RUN pip install -r requirements.txt
 COPY app ./app
 COPY data ./data
 
-# Shell form so $PORT is expanded at runtime (CONTRACT.md 3.2).
-CMD uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}
+# sh -c expands $PORT at runtime (CONTRACT.md 3.2); exec makes uvicorn PID 1 so it
+# receives stop signals directly.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]

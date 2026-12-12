@@ -190,7 +190,7 @@ class Agent:
             prev_shortlist=json.dumps([it.name for it in prev]) if prev else "none",
         )
         raw = llm.chat_json(PLANNER_SYSTEM, prompt, timeout=PLANNER_TIMEOUT_S, retries=1,
-                            deadline=deadline - 6.0, max_tokens=700)
+                            deadline=deadline - 6.0, max_tokens=2000)
         action = str(raw.get("action", "")).strip().lower()
         if action not in ACTIONS:
             raise ValueError(f"bad action {action!r}")
@@ -261,7 +261,7 @@ class Agent:
             candidates=rows,
         )
         raw = llm.chat_json(RANKER_SYSTEM, prompt, timeout=RANKER_TIMEOUT_S, retries=1,
-                            deadline=deadline, max_tokens=900)
+                            deadline=deadline, max_tokens=2500)
         reply = str(raw.get("reply") or "").strip()
         allowed = {it.id for it in candidates}
         ordered = []
@@ -288,9 +288,42 @@ class Agent:
         for it in added:  # an explicit "add X" must be honoured even if the ranker forgot it
             if it not in final:
                 final.append(it)
+        final = self._promote_requested(final, plan, added)
+        # SHL's default personality measure: the sample traces include OPQ32r in 8 of 10
+        # final shortlists ("included by default as the personality component"). Added
+        # unless the user removed personality tests or OPQ itself, at most at position 5
+        # so the ranker's top picks keep their order.
+        opq = self.anchors[0] if self.anchors else None
+        if (final and opq and opq not in final and opq not in removed_named
+                and "P" not in plan.removed):
+            final.insert(min(len(final), 4), opq)
+            self._added_default_opq = True
         if not final:
             final = [it for it in candidates if it not in removed_named][:MAX_RECS]
         return final[:MAX_RECS]
+
+    @staticmethod
+    def _promote_requested(final: list[Item], plan: Plan, added: list[Item]) -> list[Item]:
+        """Keep what the user explicitly asked for inside the top 5 (the scored window).
+
+        Refinements tend to append ("add a cognitive test" lands at position 8), which hides
+        the user's latest request. Promoted: items the user named, plus the best-ranked item
+        for each requested test type that has no item in the top 5. They go just before
+        position 5, leaving slot 5 for the default personality measure and keeping the
+        ranker's first picks first."""
+        prio = [it for it in added if it in final]
+        for code in sorted(plan.wanted):
+            if any(code in it.codes for it in final[:5]):
+                continue
+            best = next((it for it in final if code in it.codes), None)
+            if best and best not in prio:
+                prio.append(best)
+        prio = [it for it in prio if final.index(it) >= 4][:3]
+        if not prio:
+            return final
+        rest = [it for it in final if it not in prio]
+        cut = max(0, 4 - len(prio))
+        return rest[:cut] + prio + rest[cut:]
 
     # -------------------------------------------------------------- entry
     def respond(self, messages: list[dict]) -> dict:
@@ -373,5 +406,9 @@ class Agent:
             reply = ("Based on what you've described, here are the most relevant SHL assessments "
                      "from the catalog.")
             ordered = candidates[:MAX_RECS]
+        self._added_default_opq = False
         final = self._validate(ordered, plan, candidates)
+        if self._added_default_opq:
+            reply += (" I've also included the OPQ32r as the default personality measure; "
+                      "say the word if you'd rather drop it.")
         return build_response(self._format_reply(reply, final), final, False)

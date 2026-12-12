@@ -137,6 +137,7 @@ def main():
             ok, why = p(client)
         except Exception as e:
             ok, why = False, f"crash: {e}"
+        ok = bool(ok)
         passed += ok
         print(f"{'PASS' if ok else 'FAIL'}  {p.__name__}" + ("" if ok else f"  -- {why}"))
 
@@ -146,6 +147,7 @@ def main():
                 if u.rstrip(".,;)") not in CATALOG_URLS]
     for name, ok, detail in [("all_responses_schema_valid", not bad_schema, bad_schema[:3]),
                              ("all_urls_in_catalog", not bad_urls, bad_urls[:3])]:
+        ok = bool(ok)
         passed += ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}" + ("" if ok else f"  -- {detail}"))
     total = len(PROBES) + 2

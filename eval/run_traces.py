@@ -42,7 +42,7 @@ def simulate_user(facts: list[str], messages: list[dict]) -> tuple[str, bool]:
     out = llm.chat_json(
         SIM_SYSTEM.format(facts="\n".join(f"- {f}" for f in facts)),
         f"Conversation so far:\n{convo}\n\nWrite your next message.",
-        timeout=20, retries=1, max_tokens=300, temperature=0.2,
+        timeout=30, retries=2, max_tokens=1200, temperature=0.2,
     )
     return str(out.get("message") or "").strip(), bool(out.get("done"))
 
