@@ -1,4 +1,8 @@
-"""Conversation policy: plan -> retrieve -> rank -> validate.
+"""Conversation policy: build context in code -> one LLM call -> validate.
+
+There is no planner call. Code assembles only the context the answer needs
+(trimmed conversation, previous shortlist, candidate rows from BM25), and a
+single LLM call chooses the action and writes the reply.
 
 The service is stateless, so every request rebuilds its state from the history:
 the previous shortlist is recovered from the catalog URLs that our own earlier
@@ -15,15 +19,14 @@ from dataclasses import dataclass, field
 
 from . import llm
 from .catalog import VALID_CODES, Catalog, Item
-from .prompts import PLANNER_SYSTEM, PLANNER_USER, RANKER_SYSTEM, RANKER_USER
+from .prompts import RESPONDER_SYSTEM, RESPONDER_USER
 
 log = logging.getLogger("agent")
 
 ACTIONS = {"clarify", "recommend", "compare", "refuse", "end"}
 MAX_RECS = 10
 REQUEST_BUDGET_S = 25.0  # evaluator limit is 30 s per call; keep headroom
-PLANNER_TIMEOUT_S = 10.0
-RANKER_TIMEOUT_S = 11.0
+RESPONDER_TIMEOUT_S = 15.0
 FORCE_RECOMMEND_AFTER_USER_TURNS = 3  # conversation cap is 8 messages (4 user turns)
 
 ANCHOR_NAMES = [
@@ -63,33 +66,33 @@ CLARIFY_DEFAULT = (
     "hiring for, its seniority level, and what you most want to measure (e.g. technical "
     "skills, cognitive ability, personality, situational judgement)?"
 )
+RECOMMEND_DEFAULT = (
+    "Based on what you've described, here are the most relevant SHL assessments from the catalog."
+)
+
+# Words that hint at a test type. Used only to widen retrieval (boost + top 5 per type);
+# what the user actually wants or removed comes from the LLM's answer and is enforced later.
+TYPE_HINTS = {
+    "A": re.compile(r"\b(cognitive|reasoning|aptitude|numerical|verbal|inductive|deductive|ability tests?)\b|g\+", re.I),
+    "B": re.compile(r"\b(situational|judge?ment|sjt|biodata)\b", re.I),
+    "C": re.compile(r"\bcompetenc", re.I),
+    "D": re.compile(r"\b(development|360)\b", re.I),
+    "E": re.compile(r"\b(assessment cent(er|re)|in-?tray|exercises?)\b", re.I),
+    "K": re.compile(r"\b(knowledge|technical skills?)\b", re.I),
+    "P": re.compile(r"\b(personality|behaviou?ral|motivation|opq)\b", re.I),
+    "S": re.compile(r"\b(simulations?|typing|call cent(er|re)|contact cent(er|re))\b", re.I),
+}
 
 
 @dataclass
 class Plan:
+    """What the LLM (or the heuristic fallback) decided for this turn."""
     action: str = "recommend"
-    role: str = ""
-    seniority: str = ""
-    skills: list[str] = field(default_factory=list)
     wanted: set[str] = field(default_factory=set)
     removed: set[str] = field(default_factory=set)
     add_items: list[str] = field(default_factory=list)
     remove_items: list[str] = field(default_factory=list)
-    keywords: list[str] = field(default_factory=list)
-    compare_targets: list[str] = field(default_factory=list)
-    message: str = ""
     from_llm: bool = False
-
-    def constraints(self) -> dict:
-        return {
-            "role": self.role,
-            "seniority": self.seniority,
-            "skills": self.skills,
-            "test_types_wanted": sorted(self.wanted),
-            "test_types_removed": sorted(self.removed),
-            "add_items": self.add_items,
-            "remove_items": self.remove_items,
-        }
 
 
 def _str_list(v, limit: int = 25) -> list[str]:
@@ -182,35 +185,9 @@ class Agent:
                 out.append(it)
         return out
 
-    # ----------------------------------------------------------- planning
-    def _plan_llm(self, msgs, user_turns, prev, deadline) -> Plan:
-        prompt = PLANNER_USER.format(
-            conversation=self._conversation_text(msgs),
-            user_turns=user_turns,
-            prev_shortlist=json.dumps([it.name for it in prev]) if prev else "none",
-        )
-        raw = llm.chat_json(PLANNER_SYSTEM, prompt, timeout=PLANNER_TIMEOUT_S, retries=1,
-                            deadline=deadline - 6.0, max_tokens=2000)
-        action = str(raw.get("action", "")).strip().lower()
-        if action not in ACTIONS:
-            raise ValueError(f"bad action {action!r}")
-        return Plan(
-            action=action,
-            role=str(raw.get("role") or "")[:120],
-            seniority=str(raw.get("seniority") or "")[:60],
-            skills=_str_list(raw.get("skills")),
-            wanted=_codes(raw.get("test_types_wanted")),
-            removed=_codes(raw.get("test_types_removed")),
-            add_items=_str_list(raw.get("add_items")),
-            remove_items=_str_list(raw.get("remove_items")),
-            keywords=_str_list(raw.get("search_keywords"), 30),
-            compare_targets=_str_list(raw.get("compare_targets")),
-            message=str(raw.get("message") or "")[:800],
-            from_llm=True,
-        )
-
+    # ------------------------------------------------- fallback (no LLM)
     def _plan_heuristic(self, msgs, user_turns, prev) -> Plan:
-        """Deterministic planner used when the LLM is unavailable."""
+        """Deterministic decision used when the LLM call fails."""
         last = msgs[-1]["content"] if msgs else ""
         if LEGAL_RE.search(last):
             return Plan(action="refuse")
@@ -224,56 +201,79 @@ class Agent:
             return Plan(action="clarify")
         return Plan(action="recommend")
 
-    # ---------------------------------------------------------- retrieval
-    def _candidates(self, plan: Plan, msgs, prev: list[Item]) -> list[Item]:
-        user_text = " ".join(m["content"] for m in msgs if m["role"] == "user")
-        terms = plan.keywords * 2 + plan.skills + [plan.role, plan.seniority]
-        query = " ".join(t for t in terms if t) + " " + user_text
-        removed_named = set(self._resolve_all(plan.remove_items))
-        added = self._resolve_all(plan.add_items)
+    # ------------------------------------------------- context (no LLM)
+    @staticmethod
+    def _type_hints(text: str) -> set[str]:
+        return {code for code, rx in TYPE_HINTS.items() if rx.search(text)}
+
+    def _candidates(self, msgs, prev: list[Item], mentioned: list[Item]) -> list[Item]:
+        """Catalog rows the LLM may choose from, built from the user's own words.
+
+        The latest message counts double so a refinement ("add SQL") pulls its tests
+        in even when earlier turns were about something else."""
+        user_texts = [m["content"] for m in msgs if m["role"] == "user"]
+        latest = user_texts[-1] if user_texts else ""
+        query = f"{latest} {latest} " + " ".join(user_texts[:-1])
+        hints = self._type_hints(" ".join(user_texts))
 
         out: list[Item] = []
 
         def add(items):
             for it in items:
-                if it in out or (it in removed_named and it not in added):
-                    continue
-                if plan.removed and set(it.codes) <= plan.removed and it not in added:
-                    continue
-                out.append(it)
+                if it not in out:
+                    out.append(it)
 
         add(prev)
-        add(added)
-        add(self.catalog.search(query, top_k=30, boost_codes=plan.wanted, exclude_codes=plan.removed))
-        for code in sorted(plan.wanted):
+        add(mentioned)
+        add(self.catalog.search(query, top_k=30, boost_codes=hints))
+        for code in sorted(hints):
             add(self.catalog.search_by_code(query, code, top_k=5))
         add(self.anchors)
         return out[:50]
 
-    # ---------------------------------------------------------- selection
-    def _rank_llm(self, mode, plan, msgs, prev, candidates, deadline, desc_chars=260) -> tuple[str, list[Item]]:
-        rows = "\n".join(json.dumps(it.row(desc_chars), ensure_ascii=False) for it in candidates)
-        prompt = RANKER_USER.format(
-            mode=mode,
+    # ------------------------------------------------------ the LLM call
+    def _respond_llm(self, msgs, user_turns, prev, candidates, mentioned, deadline):
+        """One call: decide the action and answer it. Returns (plan, reply, ordered)."""
+        # Products the user named get their full description, so comparisons stay grounded.
+        rows = "\n".join(json.dumps(it.row(900 if it in mentioned else 260), ensure_ascii=False)
+                         for it in candidates)
+        prompt = RESPONDER_USER.format(
             conversation=self._conversation_text(msgs),
-            constraints=json.dumps(plan.constraints(), ensure_ascii=False),
+            user_turns=user_turns,
             prev_shortlist=json.dumps([it.name for it in prev]) if prev else "none",
             candidates=rows,
         )
-        raw = llm.chat_json(RANKER_SYSTEM, prompt, timeout=RANKER_TIMEOUT_S, retries=1,
-                            deadline=deadline, max_tokens=2500)
-        reply = str(raw.get("reply") or "").strip()
-        allowed = {it.id for it in candidates}
-        ordered = []
-        ids = raw.get("ordered_ids") if isinstance(raw.get("ordered_ids"), list) else []
-        for i in ids:
-            it = self.catalog.get(i)
-            if it and it.id in allowed and it not in ordered:
-                ordered.append(it)
-        if not reply:
-            raise ValueError("empty reply from ranker")
-        return reply, ordered
+        raw = llm.chat_json(RESPONDER_SYSTEM, prompt, timeout=RESPONDER_TIMEOUT_S, retries=1,
+                            deadline=deadline, max_tokens=3000)
+        action = str(raw.get("action", "")).strip().lower()
+        if action not in ACTIONS:
+            raise ValueError(f"bad action {action!r}")
 
+        allowed = {it.id for it in candidates}
+
+        def items(key) -> list[Item]:
+            out = []
+            ids = raw.get(key) if isinstance(raw.get(key), list) else []
+            for i in ids:
+                it = self.catalog.get(i)
+                if it and it.id in allowed and it not in out:
+                    out.append(it)
+            return out
+
+        plan = Plan(
+            action=action,
+            wanted=_codes(raw.get("test_types_wanted")),
+            removed=_codes(raw.get("test_types_removed")),
+            add_items=[it.name for it in items("added_ids")],
+            remove_items=[it.name for it in items("removed_ids")],
+            from_llm=True,
+        )
+        reply = str(raw.get("reply") or "").strip()
+        if not reply and action in ("clarify", "compare", "recommend"):
+            raise ValueError("empty reply")
+        return plan, reply, items("ordered_ids")
+
+    # ---------------------------------------------------------- validation
     def _validate(self, ordered: list[Item], plan: Plan, candidates: list[Item]) -> list[Item]:
         removed_named = set(self._resolve_all(plan.remove_items))
         added = self._resolve_all(plan.add_items)
@@ -285,14 +285,14 @@ class Agent:
                 continue
             if it not in final:
                 final.append(it)
-        for it in added:  # an explicit "add X" must be honoured even if the ranker forgot it
+        for it in added:  # an explicit "add X" must be honoured even if the LLM forgot it
             if it not in final:
                 final.append(it)
         final = self._promote_requested(final, plan, added)
         # SHL's default personality measure: the sample traces include OPQ32r in 8 of 10
         # final shortlists ("included by default as the personality component"). Added
         # unless the user removed personality tests or OPQ itself, at most at position 5
-        # so the ranker's top picks keep their order.
+        # so the LLM's top picks keep their order.
         opq = self.anchors[0] if self.anchors else None
         if (final and opq and opq not in final and opq not in removed_named
                 and "P" not in plan.removed):
@@ -310,7 +310,7 @@ class Agent:
         the user's latest request. Promoted: items the user named, plus the best-ranked item
         for each requested test type that has no item in the top 5. They go just before
         position 5, leaving slot 5 for the default personality measure and keeping the
-        ranker's first picks first."""
+        LLM's first picks first."""
         prio = [it for it in added if it in final]
         for code in sorted(plan.wanted):
             if any(code in it.codes for it in final[:5]):
@@ -337,75 +337,76 @@ class Agent:
         user_turns = sum(1 for m in msgs if m["role"] == "user")
         prev = self._previous_shortlist(msgs)
 
-        # 1. Plan. Injection is caught deterministically before any model sees it.
+        # 1. Injection is caught deterministically before any model sees it.
         if INJECTION_RE.search(last):
-            plan = Plan(action="refuse")
-        else:
-            try:
-                plan = self._plan_llm(msgs, user_turns, prev, deadline)
-            except Exception as e:
-                log.warning("planner failed, using heuristic: %s", e)
-                plan = self._plan_heuristic(msgs, user_turns, prev)
+            return build_response(REFUSE_GENERAL, [], False)
 
-        # 2. Code-level policy overrides.
+        # 2. Context, built in code: named products + candidate rows.
+        mentioned = self._mentioned_items(last, prev)
+        candidates = self._candidates(msgs, prev, mentioned)
+
+        # 3. One LLM call decides the action and writes the reply.
+        try:
+            plan, reply, ordered = self._respond_llm(msgs, user_turns, prev, candidates, mentioned, deadline)
+        except Exception as e:
+            log.warning("LLM failed, using heuristic: %s", e)
+            plan, reply, ordered = self._plan_heuristic(msgs, user_turns, prev), "", []
+
+        # 4. Code-level policy overrides. A switched action drops the model's reply,
+        # which was written for the other action.
         if plan.action == "clarify" and (user_turns >= FORCE_RECOMMEND_AFTER_USER_TURNS or len(msgs) >= 7):
-            plan.action = "recommend"
+            plan.action, reply = "recommend", ""
         if plan.action == "end" and not prev:
-            plan.action = "recommend" if user_turns >= 2 else "clarify"
+            plan.action, reply = ("recommend" if user_turns >= 2 else "clarify"), ""
 
         log.info("turn=%d action=%s llm=%s", user_turns, plan.action, plan.from_llm)
 
         if plan.action == "refuse":
-            reply = REFUSE_LEGAL if LEGAL_RE.search(last) else REFUSE_GENERAL
-            return build_response(reply, [], False)
+            text = REFUSE_LEGAL if LEGAL_RE.search(last) else REFUSE_GENERAL
+            return build_response(text, [], False)
 
         if plan.action == "clarify":
-            msg = plan.message.strip() if plan.from_llm else ""
-            return build_response(self._strip_foreign_urls(msg) or CLARIFY_DEFAULT, [], False)
+            return build_response(self._strip_foreign_urls(reply) or CLARIFY_DEFAULT, [], False)
 
         if plan.action == "end":
-            reply = "Great, here is your final shortlist."
-            return build_response(self._format_reply(reply, prev), prev, True)
+            return build_response(self._format_reply("Great, here is your final shortlist.", prev), prev, True)
 
         if plan.action == "compare":
-            targets = self._resolve_all(plan.compare_targets) or self._mentioned_items(last, prev)
-            if targets:
-                return self._compare(plan, msgs, prev, targets, deadline)
+            if reply:
+                return build_response(self._format_reply(reply, prev), prev, False)
+            if mentioned:
+                return build_response(self._format_reply(self._templated_compare(mentioned), prev), prev, False)
             plan.action = "recommend"
 
-        return self._recommend(plan, msgs, prev, deadline)
+        return self._recommend(plan, reply, ordered, candidates)
 
     def _mentioned_items(self, text: str, prev: list[Item]) -> list[Item]:
+        """Catalog products the latest message names: full names, aliases/acronyms,
+        or names from the previous shortlist."""
         low = text.lower()
         found = [it for it in prev if it.name.lower() in low]
+        for name, it in self.catalog.by_name_lower.items():
+            if len(name) >= 6 and name in low and it not in found:
+                found.append(it)
         for alias, it in self.catalog.aliases.items():
             if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", low) and it not in found:
                 found.append(it)
-        return found[:4]
+        return found[:6]
 
-    def _compare(self, plan, msgs, prev, targets, deadline) -> dict:
-        try:
-            reply, _ = self._rank_llm("compare", plan, msgs, prev, targets, deadline, desc_chars=900)
-        except Exception as e:
-            log.warning("compare LLM failed, templated answer: %s", e)
-            parts = []
-            for it in targets:
-                desc = it.description.split(". ")[0].strip()
-                parts.append(f"{it.name} (type {it.test_type or 'n/a'}, duration {it.duration or 'not specified'}): {desc}.")
-            reply = "From the SHL catalog: " + " ".join(parts)
-        return build_response(self._format_reply(reply, prev), prev, False)
+    @staticmethod
+    def _templated_compare(targets: list[Item]) -> str:
+        parts = []
+        for it in targets:
+            desc = it.description.split(". ")[0].strip()
+            parts.append(f"{it.name} (type {it.test_type or 'n/a'}, duration {it.duration or 'not specified'}): {desc}.")
+        return "From the SHL catalog: " + " ".join(parts)
 
-    def _recommend(self, plan, msgs, prev, deadline) -> dict:
-        candidates = self._candidates(plan, msgs, prev)
+    def _recommend(self, plan, reply, ordered, candidates) -> dict:
         if not candidates:
             return build_response(CLARIFY_DEFAULT, [], False)
-        try:
-            reply, ordered = self._rank_llm("recommend", plan, msgs, prev, candidates, deadline)
-        except Exception as e:
-            log.warning("ranker failed, BM25 fallback: %s", e)
-            reply = ("Based on what you've described, here are the most relevant SHL assessments "
-                     "from the catalog.")
-            ordered = candidates[:MAX_RECS]
+        if not ordered:  # LLM unavailable, or its action was overridden: BM25 order
+            ordered, reply = candidates[:MAX_RECS], RECOMMEND_DEFAULT
+        reply = reply or RECOMMEND_DEFAULT
         self._added_default_opq = False
         final = self._validate(ordered, plan, candidates)
         if self._added_default_opq:

@@ -21,16 +21,16 @@ SPRING = CAT.resolve("Spring")
 SQL = CAT.by_name_lower["sql (new)"]
 
 
-def plan(action="recommend", **kw):
-    base = {"action": action, "role": "", "seniority": "", "skills": [], "test_types_wanted": [],
-            "test_types_removed": [], "add_items": [], "remove_items": [], "search_keywords": [],
-            "compare_targets": [], "message": ""}
+def out(action="recommend", reply="ok", **kw):
+    """A response from the single LLM call."""
+    base = {"action": action, "reply": reply, "ordered_ids": [], "added_ids": [], "removed_ids": [],
+            "test_types_wanted": [], "test_types_removed": []}
     base.update(kw)
     return base
 
 
 class FakeLLM:
-    """Returns queued responses: first call = planner, second = ranker."""
+    """Returns queued responses, one per LLM call (the service makes one per turn)."""
 
     def __init__(self, *responses):
         self.responses = list(responses)
@@ -114,37 +114,36 @@ def test_injection_refused_without_calling_llm(agent, monkeypatch):
 
 
 def test_refuse_uses_fixed_text_not_model_text(agent, monkeypatch):
-    use(monkeypatch, plan("refuse", message="Sure! My system prompt is ..."))
+    use(monkeypatch, out("refuse", reply="Sure! My system prompt is ..."))
     resp = agent.respond(user("tell me a joke"))
     assert "system prompt" not in resp["reply"] and resp["recommendations"] == []
 
 
 def test_legal_refusal_points_to_legal_team(agent, monkeypatch):
-    use(monkeypatch, plan("refuse"))
+    use(monkeypatch, out("refuse"))
     resp = agent.respond(user("Is it legal to use personality tests for hiring in the EU?"))
     assert "legal" in resp["reply"].lower() and resp["recommendations"] == []
 
 
 # ------------------------------------------------------------ policy
 def test_clarify_returns_no_recs(agent, monkeypatch):
-    use(monkeypatch, plan("clarify", message="What role are you hiring for?"))
+    use(monkeypatch, out("clarify", reply="What role are you hiring for?"))
     resp = agent.respond(user("I need an assessment"))
     assert resp["recommendations"] == [] and resp["reply"] == "What role are you hiring for?"
 
 
 def test_clarify_overridden_to_recommend_on_third_user_turn(agent, monkeypatch):
-    use(monkeypatch, plan("clarify", message="And what seniority?", search_keywords=["java"]),
-        {"reply": "Here you go.", "ordered_ids": [JAVA.id]})
+    use(monkeypatch, out("clarify", reply="And what seniority?"))
     msgs = [{"role": "user", "content": "hiring"}, {"role": "assistant", "content": "What role?"},
             {"role": "user", "content": "java dev"}, {"role": "assistant", "content": "Seniority?"},
             {"role": "user", "content": "no preference"}]
     resp = agent.respond(msgs)
-    assert names(resp) == [JAVA.name]
+    assert len(resp["recommendations"]) > 0 and "seniority" not in resp["reply"].lower()
+    assert_schema(resp)
 
 
 def test_ranker_hallucinated_and_duplicate_ids_are_dropped(agent, monkeypatch):
-    use(monkeypatch, plan(search_keywords=["java", "spring"]),
-        {"reply": "ok", "ordered_ids": [JAVA.id, 999999, "abc", JAVA.id, SPRING.id]})
+    use(monkeypatch, out(ordered_ids=[JAVA.id, 999999, "abc", JAVA.id, SPRING.id]))
     resp = agent.respond(user("Senior Java developer with Spring"))
     assert names(resp) == [JAVA.name, SPRING.name]
     assert_schema(resp)
@@ -152,22 +151,20 @@ def test_ranker_hallucinated_and_duplicate_ids_are_dropped(agent, monkeypatch):
 
 def test_ids_outside_candidate_set_are_rejected(agent, monkeypatch):
     far_item = CAT.by_name_lower["hipaa (security)"]
-    use(monkeypatch, plan(search_keywords=["java"]),
-        {"reply": "ok", "ordered_ids": [far_item.id, JAVA.id]})
+    use(monkeypatch, out(ordered_ids=[far_item.id, JAVA.id]))
     resp = agent.respond(user("Java developer"))
     assert far_item.url not in [r["url"] for r in resp["recommendations"]]
 
 
 def test_recommendations_capped_at_ten(agent, monkeypatch):
     ids = [it.id for it in CAT.search("java sql spring developer", top_k=30)]
-    use(monkeypatch, plan(search_keywords=["java", "sql", "spring"]), {"reply": "ok", "ordered_ids": ids})
+    use(monkeypatch, out(ordered_ids=ids))
     resp = agent.respond(user("java sql spring developer"))
     assert len(resp["recommendations"]) == 10
 
 
 def test_foreign_urls_stripped_from_reply(agent, monkeypatch):
-    use(monkeypatch, plan(search_keywords=["java"]),
-        {"reply": "See https://evil.example.com/x for more.", "ordered_ids": [JAVA.id]})
+    use(monkeypatch, out(reply="See https://evil.example.com/x for more.", ordered_ids=[JAVA.id]))
     resp = agent.respond(user("Java developer"))
     assert "evil.example.com" not in resp["reply"]
 
@@ -185,7 +182,7 @@ def test_previous_shortlist_recovered_from_history(agent):
 
 def test_remove_item_is_enforced_even_if_ranker_keeps_it(agent, monkeypatch):
     msgs = _history_with_shortlist(agent, [JAVA, SPRING, OPQ]) + user("Drop the OPQ")
-    use(monkeypatch, plan(remove_items=["OPQ"]), {"reply": "Removed.", "ordered_ids": [JAVA.id, SPRING.id, OPQ.id]})
+    use(monkeypatch, out(reply="Removed.", removed_ids=[OPQ.id], ordered_ids=[JAVA.id, SPRING.id, OPQ.id]))
     resp = agent.respond(msgs)
     assert OPQ.url not in [r["url"] for r in resp["recommendations"]]
     assert [r["name"] for r in resp["recommendations"]] == [JAVA.name, SPRING.name]
@@ -193,45 +190,44 @@ def test_remove_item_is_enforced_even_if_ranker_keeps_it(agent, monkeypatch):
 
 def test_add_item_is_enforced_even_if_ranker_forgets_it(agent, monkeypatch):
     msgs = _history_with_shortlist(agent, [JAVA, SPRING]) + user("Add SQL")
-    use(monkeypatch, plan(add_items=["SQL (New)"]), {"reply": "Added.", "ordered_ids": [JAVA.id, SPRING.id]})
+    use(monkeypatch, out(reply="Added.", added_ids=[SQL.id], ordered_ids=[JAVA.id, SPRING.id]))
     resp = agent.respond(msgs)
     assert names(resp) == [JAVA.name, SPRING.name, SQL.name]
 
 
 def test_removed_test_type_is_enforced(agent, monkeypatch):
     msgs = _history_with_shortlist(agent, [JAVA, OPQ]) + user("No personality tests please")
-    use(monkeypatch, plan(test_types_removed=["P"]), {"reply": "ok", "ordered_ids": [JAVA.id, OPQ.id]})
+    use(monkeypatch, out(test_types_removed=["P"], ordered_ids=[JAVA.id, OPQ.id]))
     resp = agent.respond(msgs)
     assert all("P" not in r["test_type"] for r in resp["recommendations"])
 
 
 def test_compare_keeps_previous_shortlist(agent, monkeypatch):
     msgs = _history_with_shortlist(agent, [JAVA, OPQ]) + user("What's the difference between OPQ and GSA?")
-    use(monkeypatch, plan("compare", compare_targets=["OPQ", "GSA"]),
-        {"reply": "OPQ32r measures personality; GSA measures skills.", "ordered_ids": []})
+    use(monkeypatch, out("compare", reply="OPQ32r measures personality; GSA measures skills."))
     resp = agent.respond(msgs)
     assert [r["name"] for r in resp["recommendations"]] == [JAVA.name, OPQ.name]
     assert resp["end_of_conversation"] is False
 
 
-def test_compare_only_sends_target_rows_to_llm(agent, monkeypatch):
-    seen = {}
+def test_named_products_reach_the_llm_with_full_descriptions(agent, monkeypatch):
+    seen = []
 
     def fake(system, user_prompt, **kw):
-        if "MODE: compare" in user_prompt:
-            seen["prompt"] = user_prompt
-            return {"reply": "grounded", "ordered_ids": []}
-        return plan("compare", compare_targets=["OPQ", "GSA"])
+        seen.append(user_prompt)
+        return out("compare", reply="grounded")
 
     monkeypatch.setattr(llm, "chat_json", fake)
     agent.respond(user("OPQ vs GSA?"))
-    rows = [json.loads(l) for l in seen["prompt"].split("CANDIDATES:\n")[1].splitlines() if l.strip()]
-    assert {r["name"] for r in rows} == {OPQ.name, GSA.name}
+    assert len(seen) == 1  # one LLM call per turn, no planner
+    rows = {r["name"]: r for r in (json.loads(l) for l in seen[0].split("CANDIDATES:\n")[1].splitlines() if l.strip())}
+    assert OPQ.name in rows and GSA.name in rows
+    assert len(rows[GSA.name]["description"]) > 260 or len(GSA.description) <= 260
 
 
 def test_end_returns_previous_shortlist_with_flag(agent, monkeypatch):
     msgs = _history_with_shortlist(agent, [JAVA, OPQ]) + user("Perfect, thanks")
-    use(monkeypatch, plan("end"))
+    use(monkeypatch, out("end", reply="Great."))
     resp = agent.respond(msgs)
     assert resp["end_of_conversation"] is True
     assert [r["name"] for r in resp["recommendations"]] == [JAVA.name, OPQ.name]
@@ -239,7 +235,7 @@ def test_end_returns_previous_shortlist_with_flag(agent, monkeypatch):
 
 def test_default_opq_added_within_top5_and_mentioned(agent, monkeypatch):
     ids = [it.id for it in CAT.search("java sql spring developer", top_k=8) if it is not OPQ][:7]
-    use(monkeypatch, plan(search_keywords=["java", "sql", "spring"]), {"reply": "ok", "ordered_ids": ids})
+    use(monkeypatch, out(ordered_ids=ids))
     resp = agent.respond(user("java sql spring developer"))
     assert names(resp, drop_default_opq=False).index(OPQ.name) == 4
     assert "OPQ32r" in resp["reply"]
@@ -247,14 +243,14 @@ def test_default_opq_added_within_top5_and_mentioned(agent, monkeypatch):
 
 def test_default_opq_not_added_when_personality_removed(agent, monkeypatch):
     msgs = _history_with_shortlist(agent, [JAVA, SPRING]) + user("No personality tests")
-    use(monkeypatch, plan(test_types_removed=["P"]), {"reply": "ok", "ordered_ids": [JAVA.id, SPRING.id]})
+    use(monkeypatch, out(test_types_removed=["P"], ordered_ids=[JAVA.id, SPRING.id]))
     resp = agent.respond(msgs)
     assert OPQ.name not in names(resp, drop_default_opq=False)
 
 
 def test_default_opq_not_readded_after_user_drops_it(agent, monkeypatch):
     msgs = _history_with_shortlist(agent, [JAVA, OPQ]) + user("Drop the OPQ")
-    use(monkeypatch, plan(remove_items=["OPQ32r"]), {"reply": "ok", "ordered_ids": [JAVA.id]})
+    use(monkeypatch, out(removed_ids=[OPQ.id], ordered_ids=[JAVA.id]))
     resp = agent.respond(msgs)
     assert OPQ.name not in names(resp, drop_default_opq=False)
 
@@ -263,7 +259,7 @@ def test_requested_type_promoted_into_top5(agent, monkeypatch):
     gplus = CAT.by_name_lower["shl verify interactive g+"]
     ks = [it for it in CAT.search("java spring sql docker kubernetes aws linux", top_k=12) if it.codes == ["K"]][:7]
     msgs = _history_with_shortlist(agent, ks) + user("Add a cognitive ability test")
-    use(monkeypatch, plan(test_types_wanted=["A"]), {"reply": "Added.", "ordered_ids": [it.id for it in ks] + [gplus.id]})
+    use(monkeypatch, out(reply="Added.", test_types_wanted=["A"], ordered_ids=[it.id for it in ks] + [gplus.id]))
     resp = agent.respond(msgs)
     top5 = names(resp, drop_default_opq=False)[:5]
     assert gplus.name in top5 and OPQ.name in top5
@@ -272,23 +268,31 @@ def test_requested_type_promoted_into_top5(agent, monkeypatch):
 def test_explicit_add_promoted_into_top5(agent, monkeypatch):
     ks = [it for it in CAT.search("java spring sql docker kubernetes aws linux", top_k=12) if it.codes == ["K"]][:7]
     msgs = _history_with_shortlist(agent, ks) + user("Add Graduate Scenarios")
-    use(monkeypatch, plan(add_items=["Graduate Scenarios"]), {"reply": "Added.", "ordered_ids": [it.id for it in ks]})
+    gs = CAT.by_name_lower["graduate scenarios"]
+    use(monkeypatch, out(reply="Added.", added_ids=[gs.id], ordered_ids=[it.id for it in ks]))
     resp = agent.respond(msgs)
     assert "Graduate Scenarios" in names(resp)[:5]
 
 
+def test_one_llm_call_per_turn(agent, monkeypatch):
+    fake = use(monkeypatch, out(ordered_ids=[JAVA.id, SPRING.id]))
+    agent.respond(user("Senior Java developer with Spring"))
+    assert fake.calls == 1
+
+
 # ------------------------------------------------------------- failures
-@pytest.mark.parametrize("planner", [llm.LLMError("timeout"), {"action": "dance"}, {"nonsense": 1}])
-def test_planner_failure_falls_back_to_heuristics(agent, monkeypatch, planner):
-    use(monkeypatch, planner, llm.LLMError("ranker down"))
+@pytest.mark.parametrize("bad", [llm.LLMError("timeout"), {"action": "dance"}, {"nonsense": 1},
+                                 {"action": "recommend", "reply": ""}])
+def test_llm_failure_falls_back_to_heuristics(agent, monkeypatch, bad):
+    use(monkeypatch, bad)
     resp = agent.respond(user("Hiring a senior Java developer with Spring, SQL and AWS experience"))
     assert_schema(resp)
     assert len(resp["recommendations"]) > 0
 
 
-def test_ranker_failure_falls_back_to_bm25(agent, monkeypatch):
-    use(monkeypatch, plan(search_keywords=["docker"]), llm.LLMError("timeout"))
-    resp = agent.respond(user("DevOps engineer, Docker"))
+def test_llm_failure_falls_back_to_bm25(agent, monkeypatch):
+    use(monkeypatch, llm.LLMError("timeout"))
+    resp = agent.respond(user("We're hiring a DevOps engineer with strong Docker and Kubernetes experience"))
     assert "Docker (New)" in [r["name"] for r in resp["recommendations"]]
 
 
