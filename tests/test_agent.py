@@ -305,6 +305,13 @@ def client(monkeypatch):
     return TestClient(main.app)
 
 
+def test_index_page_is_served_and_kept_out_of_schema(client):
+    r = client.get("/")
+    assert r.status_code == 200 and "text/html" in r.headers["content-type"]
+    assert "/chat" in r.text and "http://" not in r.text and "https://" not in r.text
+    assert set(client.get("/openapi.json").json()["paths"]) == {"/health", "/chat"}
+
+
 def test_health(client):
     r = client.get("/health")
     assert r.status_code == 200 and r.json() == {"status": "ok"}

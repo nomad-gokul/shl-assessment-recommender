@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -43,6 +45,16 @@ class ChatResponse(BaseModel):
     reply: str
     recommendations: list[Recommendation]
     end_of_conversation: bool
+
+
+INDEX_HTML = (Path(__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+
+
+@app.get("/", response_class=HTMLResponse, include_in_schema=False)
+def index() -> str:
+    """Minimal self-contained chat UI (no external assets). It keeps the history in
+    the browser and calls POST /chat with all of it, so the server stays stateless."""
+    return INDEX_HTML
 
 
 @app.get("/health")
