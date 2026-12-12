@@ -48,7 +48,3 @@ Run 4: max latency 8.3 s, zero LLM fallbacks, all responses schema-valid.
 - **Appending refinements.** An added test landed at position 8, outside the scored top 5; the validator now promotes requested items.
 
 **Stack:** FastAPI + Pydantic, OpenAI SDK against `OPENAI_BASE_URL`, `rank_bm25`, `rapidfuzz`; no vector store or local models; `python:3.12-slim` image starting in about a second.
-
-## AI tools used
-
-Claude Code (agentic coding assistant) was used to read the starter repo, implement the service, write unit tests and evaluation scripts, and run the measurement loop. I directed the design, reviewed the code, and can explain every decision above.
